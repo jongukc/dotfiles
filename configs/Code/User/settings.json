@@ -4,6 +4,8 @@
     "window.enableMenuBarMnemonics": false,
     "window.menuBarVisibility": "compact",
     "editor.lineNumbers": "relative",
+    "editor.fontFamily": "'JetBrainsMono NF', 'JetBrainsMono Nerd Font', monospace",
+    "terminal.integrated.fontFamily": "'JetBrainsMono NF', 'JetBrainsMono Nerd Font', monospace",
     "editor.fontSize": 18,
     "editor.minimap.enabled": false,
     "workbench.statusBar.experimental.fontSize": 16,
