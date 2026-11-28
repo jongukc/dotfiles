@@ -68,6 +68,40 @@ if [ "$OS" = "Darwin" ]; then
         fi
     }
 
+    function xcode_setup {
+        echo "[*] xcode_setup"
+
+        local clt_dir="/Library/Developer/CommandLineTools"
+        if [ ! -x "$clt_dir/usr/bin/clang" ]; then
+            echo "[+] Installing Xcode Command Line Tools"
+            local clt_placeholder="/tmp/.com.apple.dt.CommandLineTools.installondemand.in-progress"
+            touch "$clt_placeholder"
+
+            local clt_label
+            clt_label="$(softwareupdate -l 2>/dev/null | sed -n 's/^[[:space:]]*\* Label: //p' | grep -i "Command Line Tools" | sort -V | tail -n 1 || true)"
+            if [ -n "$clt_label" ]; then
+                echo "[+] Installing $clt_label"
+                sudo softwareupdate -i "$clt_label" || true
+            fi
+            rm -f "$clt_placeholder"
+
+            if [ ! -x "$clt_dir/usr/bin/clang" ]; then
+                xcode-select --install || true
+                echo "[!] Complete the Xcode Command Line Tools installation prompt to continue..."
+                until [ -x "$clt_dir/usr/bin/clang" ]; do
+                    sleep 5
+                done
+            fi
+        fi
+
+        local current_dev_dir
+        current_dev_dir="$(xcode-select -p 2>/dev/null || true)"
+        if [ "$current_dev_dir" != "$clt_dir" ]; then
+            echo "[+] Switching active developer directory to $clt_dir"
+            sudo xcode-select -s "$clt_dir"
+        fi
+    }
+
     function brew_setup {
         if [ "$BREW_READY" = "1" ]; then
             return
@@ -366,6 +400,7 @@ if [ "$OS" = "Darwin" ]; then
     function setup {
         set -e
 
+        xcode_setup
         brew_setup
         git_setup
         gdb_setup
