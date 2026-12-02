@@ -3,7 +3,7 @@
  * Maintainer: joekamprad [joekamprad //a_t// endeavouros.com]
  *******************************************************/
 configuration {
-    font:            "JetBrainsMono NF 13";
+    font:            "MonaspiceNe NF 13";
     show-icons:      false;
     icon-theme:      "Qogir";
     scroll-method:   0;

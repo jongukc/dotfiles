@@ -166,8 +166,8 @@ if [ "$OS" = "Darwin" ]; then
             iterm2)
                 [ -d "/Applications/iTerm.app" ]
                 ;;
-            font-jetbrains-mono-nerd-font)
-                compgen -G "$HOME/Library/Fonts/JetBrainsMono*NerdFont*.ttf" >/dev/null
+            font-monaspice-nerd-font)
+                compgen -G "$HOME/Library/Fonts/MonaspiceNeNerdFont-*.otf" >/dev/null
                 ;;
             font-noto-sans-cjk)
                 [ -f "$HOME/Library/Fonts/NotoSansCJK.ttc" ] || [ -f "/Library/Fonts/NotoSansCJK.ttc" ]
@@ -332,7 +332,7 @@ if [ "$OS" = "Darwin" ]; then
 
     function font_setup {
         echo "[*] font_setup"
-        brew_install_cask font-jetbrains-mono-nerd-font font-noto-sans-cjk
+        brew_install_cask font-monaspice-nerd-font font-noto-sans-cjk
     }
 
     function iterm2_setup {
@@ -459,7 +459,6 @@ function pkg {
             python)                  echo "python3" ;;
             visual-studio-code-bin)   echo "code" ;;
             google-chrome)           echo "google-chrome-stable" ;;
-            ttf-jetbrains-mono-nerd) echo "fonts-jetbrains-mono" ;;
             noto-fonts-cjk)          echo "fonts-noto-cjk" ;;
             arc-gtk-theme)           echo "arc-theme" ;;
             xorg-xwayland)           echo "xwayland" ;;
@@ -919,18 +918,25 @@ function chrome_setup {
 function font_setup {
     echo "[*] font_setup"
 
-    install $(pkg ttf-jetbrains-mono-nerd)
     install $(pkg noto-fonts-cjk)
 
-    if [ "$DISTRO" = "debian" ]; then
-        echo "[+] Installing JetBrainsMono Nerd Font manually..."
-        FONT_DIR="$HOME/.local/share/fonts"
-        mkdir -p "$FONT_DIR"
-        if [ ! -f "$FONT_DIR/JetBrainsMonoNerdFont-Regular.ttf" ]; then
-            wget -q https://github.com/ryanoasis/nerd-fonts/releases/latest/download/JetBrainsMono.tar.xz -O /tmp/JetBrainsMono.tar.xz
-            tar xf /tmp/JetBrainsMono.tar.xz -C "$FONT_DIR"
-            rm -f /tmp/JetBrainsMono.tar.xz
-            fc-cache -fv
+    # "MonaspiceNe NF" is Nerd Fonts' build of GitHub Next's Monaspace Neon (renamed
+    # for the font's reserved name). Unlike GitHub Next's own "Monaspace Neon NF" it
+    # has the larger, non-Mono icons; texture healing (calt) is kept. Arch packages it;
+    # Debian gets the release tarball.
+    if [ "$DISTRO" = "arch" ]; then
+        install otf-monaspace-nerd
+    else
+        local font_dir="$HOME/.local/share/fonts/MonaspiceNeNerdFont"
+        if [ ! -f "$font_dir/MonaspiceNeNerdFont-Regular.otf" ]; then
+            echo "[+] Installing MonaspiceNe Nerd Font manually..."
+            local tmp
+            tmp=$(mktemp -d)
+            curl -fsSL https://github.com/ryanoasis/nerd-fonts/releases/latest/download/Monaspace.tar.xz -o "$tmp/Monaspace.tar.xz"
+            mkdir -p "$font_dir"
+            tar xJf "$tmp/Monaspace.tar.xz" -C "$font_dir" --wildcards 'MonaspiceNeNerdFont-*'
+            rm -rf "$tmp"
+            fc-cache -f "$font_dir"
         fi
     fi
 }
