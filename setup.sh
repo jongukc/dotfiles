@@ -9,6 +9,7 @@ OS="$(uname -s)"
 
 # Native Windows entry point: ./setup.ps1 (PowerShell), not this Unix installer.
 source "$ROOT/scripts/vscodium.sh"
+source "$ROOT/scripts/geul.sh"
 
 function setup_targets {
     local target_list="all" opt OPTIND=1 OPTARG
@@ -416,6 +417,7 @@ if [ "$OS" = "Darwin" ]; then
         _docker_setup
         lua_setup
         nvim_setup
+        geul_setup
         chrome_setup
         font_setup
         iterm2_setup
@@ -1051,6 +1053,7 @@ function setup {
     vscodium_setup
     lua_setup
     nvim_setup
+    geul_setup
     chrome_setup
     font_setup
     theme_setup

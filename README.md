@@ -24,6 +24,7 @@ and systemd user services.
 ./setup.sh -t zsh
 ./setup.sh -t tmux
 ./setup.sh -t nvim
+./setup.sh -t geul
 ./setup.sh -t vscode
 ./setup.sh -t vscodium
 
@@ -49,6 +50,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\setup.ps1
 .\setup.ps1 -Target powershell
 .\setup.ps1 -Target psmux
 .\setup.ps1 -Target vscodium
+.\setup.ps1 -Target geul
 .\setup.ps1 -Target terminal
 
 # Install/configure multiple components in the order listed
@@ -142,11 +144,27 @@ are replaced or omitted. Resurrect/Continuum reboot restoration is not migrated;
 psmux's normal detach/reattach keeps running sessions alive. Existing sessions
 are not terminated or reconfigured by setup.
 
+### Geul
+
+`configs/geul/` contains the Geul Lua configuration (`init.lua`, `lua/geul/`,
+and `themes/`, including `dalbit`, Monaspace Nerd Font with texture healing,
+and `clipboard = "unnamedplus"`).
+
+- Linux: `./setup.sh -t geul` (downloads the latest `.deb` from `jongukc/geul`
+  on Debian/Ubuntu via `gh` or `GH_TOKEN`, or builds from source on Arch and as
+  a fallback, then deploys `~/.config/geul`).
+- macOS: `./setup.sh -t geul` (installs `Geul.app` from the latest DMG or
+  builds from source, symlinks `~/.local/bin/geul`, and deploys
+  `~/.config/geul`).
+- Windows: `.\setup.ps1 -Target geul` (installs the portable Windows zip into
+  `%LOCALAPPDATA%\dotfiles\packages\geul` when `gh` or `GH_TOKEN` is available
+  and deploys `%APPDATA%\geul`).
+
 ### Validation
 
 ```bash
 python3 -m unittest discover -s tests -v
-bash -n setup.sh scripts/vscodium.sh
+bash -n setup.sh scripts/vscodium.sh scripts/geul.sh
 ```
 
 On Windows, `tests/Test-WindowsSetup.ps1` checks PowerShell syntax, the installed
@@ -155,10 +173,10 @@ requires the tools installed by `setup.ps1` and cleans up only its test session.
 
 ## Components
 
-- **macOS**: Homebrew, git, GDB, bash, zsh, oh-my-zsh, tmux, Vim, Neovim, VS Code, pyenv, ranger, w3m, Lua, Docker Desktop, Chrome, iTerm2 (dalbit colorscheme), fonts, mdview assets
+- **macOS**: Homebrew, git, GDB, bash, zsh, oh-my-zsh, tmux, Vim, Neovim, Geul, VS Code, pyenv, ranger, w3m, Lua, Docker Desktop, Chrome, iTerm2 (dalbit colorscheme), fonts, mdview assets
 - **Linux WM**: Hyprland (waybar, rofi-wayland, mako, kitty, hyprlock, hypridle)
 - **Shell**: zsh (oh-my-zsh, powerlevel10k, fzf, autojump)
-- **Editor**: Neovim, Vim, VS Code, VSCodium + Dalbit
+- **Editor**: Neovim, Geul, Vim, VS Code, VSCodium + Dalbit
 - **Terminal**: kitty + dalbit colorscheme (Linux; foot kept as a fallback), iTerm2 + dalbit colorscheme (macOS), tmux
 - **Input**: fcitx5 (Hangul)
 - **Dev**: git, gdb, pyenv, lua, docker, ranger

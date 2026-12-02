@@ -11,7 +11,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $targets = @($Target -split ',' | ForEach-Object { $_.Trim() })
-$validTargets = @('all', 'tools', 'powershell', 'psmux', 'vscodium', 'terminal')
+$validTargets = @('all', 'tools', 'powershell', 'psmux', 'vscodium', 'geul', 'terminal')
 foreach ($name in $targets) {
     if ($name -notin $validTargets) {
         throw "Invalid setup target '$name'. Valid targets: $($validTargets -join ', ')."
@@ -33,6 +33,7 @@ if ($DryRun) {
     Write-Output 'powershell: PowerShell 7, Starship, zoxide, fzf; managed profile loader (existing profile retained)'
     Write-Output 'psmux: native psmux/pmux/tmux, ~/.psmux.conf; existing sessions left running'
     Write-Output 'vscodium: current portable config, extension manifest, bundled Dalbit theme; backup changed files'
+    Write-Output 'geul: portable Geul release (via gh/GH_TOKEN if authenticated) and %APPDATA%\geul Lua config; backup changed files'
     Write-Output 'terminal: named Dalbit PowerShell profile in a Windows Terminal fragment'
     return
 }
@@ -233,6 +234,83 @@ function Install-VSCodiumConfig {
         }
     }
 }
+function Install-GeulConfig {
+    if (-not $SkipPackages) {
+        $existing = Get-Command geul.exe -ErrorAction SilentlyContinue
+        $installedPath = if ($existing) { $existing.Source } else { $null }
+        if (-not $installedPath) {
+            foreach ($candidate in @(
+                $script:toolState['geul'],
+                (Join-Path $env:LOCALAPPDATA 'Programs/Geul/geul.exe'),
+                (Join-Path $env:ProgramFiles 'Geul/geul.exe')
+            )) {
+                if ($candidate -and (Test-Path -LiteralPath $candidate)) {
+                    $installedPath = $candidate
+                    break
+                }
+            }
+        }
+        if (-not $installedPath -or $UpdateTools) {
+            $tmp = Join-Path ([IO.Path]::GetTempPath()) ('dotfiles-geul-' + [guid]::NewGuid().ToString('N'))
+            New-Item -ItemType Directory -Path $tmp -Force | Out-Null
+            try {
+                $archive = $null
+                $tag = $null
+                $gh = Get-Command gh -ErrorAction SilentlyContinue
+                if ($gh) {
+                    $tag = (& $gh.Source release view -R jongukc/geul --json tagName -q .tagName 2>$null)
+                    if ($LASTEXITCODE -eq 0 -and $tag) {
+                        & $gh.Source release download -R jongukc/geul --pattern 'geul-*-windows-x86_64.zip' --dir $tmp --clobber | Out-Host
+                        if ($LASTEXITCODE -eq 0) {
+                            $archive = Get-ChildItem -LiteralPath $tmp -Filter 'geul-*-windows-*.zip' -File | Select-Object -First 1
+                        }
+                    }
+                }
+                if (-not $archive) {
+                    $token = if ($env:GH_TOKEN) { $env:GH_TOKEN } else { $env:GITHUB_TOKEN }
+                    if ($token) {
+                        $headers = @{ 'User-Agent' = 'dotfiles-windows-setup'; 'Authorization' = "Bearer $token"; 'Accept' = 'application/vnd.github+json' }
+                        $release = Invoke-RestMethod 'https://api.github.com/repos/jongukc/geul/releases/latest' -Headers $headers
+                        $tag = $release.tag_name
+                        $asset = @($release.assets | Where-Object { $_.name -like 'geul-*-windows-x86_64.zip' }) | Select-Object -First 1
+                        if ($asset) {
+                            $zipOut = Join-Path $tmp $asset.name
+                            Write-Host "[+] Downloading $($asset.name)"
+                            $dlHeaders = @{ 'User-Agent' = 'dotfiles-windows-setup'; 'Authorization' = "Bearer $token"; 'Accept' = 'application/octet-stream' }
+                            Invoke-WebRequest $asset.url -Headers $dlHeaders -OutFile $zipOut -UseBasicParsing
+                            $archive = Get-Item -LiteralPath $zipOut
+                        }
+                    }
+                }
+                if ($archive) {
+                    $verDir = if ($tag) { $tag } else { 'latest' }
+                    $destination = Join-Path $toolsRoot "packages/geul/$verDir"
+                    New-Item -ItemType Directory -Path $destination -Force | Out-Null
+                    Expand-Archive -LiteralPath $archive.FullName -DestinationPath $destination -Force
+                    $binary = Get-ChildItem -LiteralPath $destination -Filter 'geul.exe' -File -Recurse | Select-Object -First 1
+                    if ($binary) {
+                        Write-ToolShims geul $binary.FullName @()
+                        $script:toolState['geul'] = $binary.FullName
+                        Save-ToolState
+                        $installedPath = $binary.FullName
+                    }
+                } elseif (-not $installedPath) {
+                    Write-Host "[!] Could not download jongukc/geul release (authenticate with 'gh auth login' or set GH_TOKEN); deploying config only."
+                }
+            } finally {
+                Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
+    $source = Join-Path $configRoot 'geul'
+    $destination = Join-Path $env:APPDATA 'geul'
+    if (Test-Path -LiteralPath $source) {
+        foreach ($file in Get-ChildItem -LiteralPath $source -File -Recurse) {
+            $rel = $file.FullName.Substring($source.Length).TrimStart('\', '/')
+            Copy-ManagedFile $file.FullName (Join-Path $destination $rel)
+        }
+    }
+}
 function Install-TerminalConfig {
     $palette = Get-Content -LiteralPath (Join-Path $configRoot 'windows-terminal/dalbit.json') -Raw | ConvertFrom-Json -AsHashtable
     $palette['profiles'] = @([ordered]@{
@@ -245,11 +323,12 @@ function Install-TerminalConfig {
 }
 
 switch ($targets) {
-    'all' { Install-PowerShellConfig; Install-PsmuxConfig; Install-VSCodiumConfig; Install-TerminalConfig }
+    'all' { Install-PowerShellConfig; Install-PsmuxConfig; Install-VSCodiumConfig; Install-GeulConfig; Install-TerminalConfig }
     'tools' { Install-PowerShellConfig; Install-PsmuxConfig }
     'powershell' { Install-PowerShellConfig }
     'psmux' { Install-PsmuxConfig }
     'vscodium' { Install-VSCodiumConfig }
+    'geul' { Install-GeulConfig }
     'terminal' { Install-TerminalConfig }
 }
 Write-Host "[+] $targetList configured. Changed files backed up under $backupRoot (if any)."
