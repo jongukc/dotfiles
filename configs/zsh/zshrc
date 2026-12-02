@@ -149,6 +149,12 @@ export EDITOR="nvim"
 alias vim="nvim"
 #alias icat="kitty +kitten icat"
 
+# kitty sets TERM=xterm-kitty, whose terminfo is missing on some hosts (e.g. ashe)
+# and breaks remote shells/TUIs; ssh from kitty announces xterm-256color instead.
+if [[ "$TERM" == xterm-kitty ]]; then
+  alias ssh='TERM=xterm-256color ssh'
+fi
+
 mdview()
 {
   local browser=0

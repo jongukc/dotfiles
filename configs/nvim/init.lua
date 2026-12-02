@@ -1144,6 +1144,191 @@ do
 	})
 end
 
+-- ---- lazygit (in a float; no plugin) -----------------------------------------
+-- Runs on the repository of the current buffer (else the cwd's). `q` quits it
+-- and closes the float; buffers changed on disk are then reloaded. A file
+-- opened from lazygit (`e`) goes to the window lazygit was started from: its
+-- edit commands send this nvim `q` and then the file over $NVIM. (lazygit's
+-- own nvim-remote preset does the same, but opens a new tab page.)
+do
+	local remote = 'nvim --server "$NVIM" '
+	local quit = remote .. '--remote-send "q" && ' .. remote
+	local lazygit_yml = {
+		"os:",
+		"  editInTerminal: false",
+		("  edit: '%s--remote {{filename}}'"):format(quit),
+		("  editAtLine: '%s--remote {{filename}} && %s--remote-send \":{{line}}<CR>\"'"):format(quit, remote),
+		"  editAtLineAndWait: 'nvim +{{line}} -- {{filename}}'",
+		("  openDirInEditor: '%s--remote {{dir}}'"):format(quit),
+	}
+
+	local lg -- the running lazygit: { buf, win, prev, job, handed_off }
+	local user_config -- lazygit's own config.yml, if any (looked up once)
+
+	local function float_config()
+		local cols, rows = vim.o.columns, vim.o.lines - vim.o.cmdheight
+		local width = math.max(1, math.min(cols - 2, math.floor(cols * 0.9)))
+		local height = math.max(1, math.min(rows - 2, math.floor(rows * 0.9)))
+		return {
+			relative = "editor",
+			width = width,
+			height = height,
+			col = math.max(0, math.floor((cols - width - 2) / 2)),
+			row = math.max(0, math.floor((rows - height - 2) / 2)),
+			border = "rounded",
+			style = "minimal",
+		}
+	end
+
+	-- Directory of the current buffer: its file's, Oil's listing, else the cwd
+	local function buf_dir()
+		if vim.bo.filetype == "oil" then
+			return require("oil").get_current_dir() or vim.uv.cwd()
+		end
+		local name = vim.api.nvim_buf_get_name(0)
+		if vim.bo.buftype == "" and name ~= "" and vim.uv.fs_stat(vim.fs.dirname(name)) then
+			return vim.fs.dirname(name)
+		end
+		return vim.uv.cwd()
+	end
+
+	-- LG_CONFIG_FILE: the user's lazygit config, then the edit commands above.
+	-- (They are POSIX sh, so Windows keeps lazygit's default editor.)
+	local function lazygit_env()
+		if vim.fn.has("win32") == 1 then
+			return nil
+		end
+		local override = vim.fn.stdpath("cache") .. "/lazygit-nvim.yml"
+		vim.fn.mkdir(vim.fs.dirname(override), "p")
+		vim.fn.writefile(lazygit_yml, override)
+		if user_config == nil then
+			local own = vim.env.LG_CONFIG_FILE
+			if not own or own == "" then
+				local r = vim.system({ "lazygit", "--print-config-dir" }, { text = true }):wait()
+				own = vim.trim(r.stdout or "") .. "/config.yml"
+				own = vim.uv.fs_stat(own) and own or ""
+			end
+			user_config = own
+		end
+		return { LG_CONFIG_FILE = user_config == "" and override or user_config .. "," .. override }
+	end
+
+	-- `e` in lazygit runs `:drop file`, which lands in the float: show the file
+	-- in the window lazygit was opened from instead, and close the float.
+	-- lazygit quits by itself on the `q` sent first.
+	local function hand_off(self, buf)
+		if not vim.api.nvim_win_is_valid(self.win) then
+			return
+		end
+		local target = self.prev
+		if not vim.api.nvim_win_is_valid(target) then
+			target = vim.tbl_filter(function(w)
+				return vim.api.nvim_win_get_config(w).relative == ""
+			end, vim.api.nvim_tabpage_list_wins(0))[1]
+		end
+		local cursor = vim.api.nvim_win_get_cursor(self.win)
+		self.handed_off = true
+		vim.api.nvim_win_set_buf(self.win, self.buf) -- keep the float's options off the file
+		vim.api.nvim_win_set_buf(target, buf)
+		vim.api.nvim_win_set_cursor(target, cursor)
+		vim.api.nvim_set_current_win(target)
+		vim.api.nvim_win_close(self.win, true)
+	end
+
+	local function open(args)
+		if vim.fn.executable("lazygit") == 0 then
+			vim.notify("lazygit is not installed", vim.log.levels.ERROR)
+			return
+		end
+		if lg and vim.api.nvim_win_is_valid(lg.win) then
+			vim.api.nvim_set_current_win(lg.win)
+			vim.cmd.startinsert()
+			return
+		elseif lg then
+			vim.fn.jobstop(lg.job) -- its float is gone; start over
+		end
+
+		local dir = buf_dir()
+		local cwd = vim.fs.root(dir, ".git") or vim.fs.root(vim.uv.cwd(), ".git") or dir
+		local self = { prev = vim.api.nvim_get_current_win(), buf = vim.api.nvim_create_buf(false, true) }
+		self.win = vim.api.nvim_open_win(self.buf, true, float_config())
+		lg = self
+
+		local group = vim.api.nvim_create_augroup("user.lazygit", {})
+		self.job = vim.fn.jobstart(vim.list_extend({ "lazygit" }, args or {}), {
+			term = true,
+			cwd = cwd,
+			env = lazygit_env(),
+			on_exit = function()
+				vim.schedule(function()
+					if lg == self then
+						lg = nil
+						vim.api.nvim_clear_autocmds({ group = group })
+					end
+					if vim.api.nvim_buf_is_valid(self.buf) then
+						vim.api.nvim_buf_delete(self.buf, { force = true })
+					end
+					vim.cmd.checktime()
+				end)
+			end,
+		})
+
+		vim.api.nvim_create_autocmd("BufWinEnter", {
+			group = group,
+			callback = function(ev)
+				if ev.buf ~= self.buf and vim.api.nvim_get_current_win() == self.win then
+					vim.schedule(function()
+						hand_off(self, ev.buf)
+					end)
+				end
+			end,
+		})
+		-- Closed some other way (:q): stop lazygit too
+		vim.api.nvim_create_autocmd("WinClosed", {
+			group = group,
+			pattern = tostring(self.win),
+			once = true,
+			callback = function()
+				if not self.handed_off then
+					vim.fn.jobstop(self.job)
+				end
+			end,
+		})
+		vim.api.nvim_create_autocmd("VimResized", {
+			group = group,
+			callback = function()
+				if vim.api.nvim_win_is_valid(self.win) then
+					vim.api.nvim_win_set_config(self.win, float_config())
+				end
+			end,
+		})
+
+		-- Alt+h/j/k/l would leave the float open behind another window: hand
+		-- them to lazygit instead of navigating.
+		for _, key in ipairs({ "<M-h>", "<M-j>", "<M-k>", "<M-l>" }) do
+			map("t", key, key, { buf = self.buf })
+		end
+		vim.cmd.startinsert()
+	end
+
+	vim.api.nvim_create_user_command("LazyGit", function(o)
+		open(o.fargs)
+	end, { nargs = "*", desc = "Open lazygit; arguments are passed to it" })
+
+	map("n", "<leader>gg", open, { desc = "Lazy[G]it" })
+	map("n", "<leader>gl", function()
+		open({ "log" })
+	end, { desc = "LazyGit: [L]og" })
+	map("n", "<leader>gf", function()
+		local file = vim.api.nvim_buf_get_name(0)
+		if vim.bo.buftype ~= "" or file == "" or not vim.uv.fs_stat(file) then
+			vim.notify("This buffer has no file on disk", vim.log.levels.WARN)
+			return
+		end
+		open({ "--filter", file })
+	end, { desc = "LazyGit: current [F]ile history" })
+end
+
 -- =============================================================================
 -- 15. Editing
 -- =============================================================================

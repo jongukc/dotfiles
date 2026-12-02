@@ -102,7 +102,8 @@ def install_lazygit():
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=('snapshot', 'install'))
+    parser.add_argument('action', choices=('snapshot', 'install', 'lazygit'),
+                        help='lazygit: install LazyGit into ~/.local/bin unless it is on PATH')
     parser.add_argument('--cli')
     parser.add_argument('--directory', type=pathlib.Path)
     parser.add_argument('--vscode', action='store_true', help='install into Visual Studio Code')
@@ -113,7 +114,9 @@ if __name__ == '__main__':
     command = 'code' if args.vscode else 'codium'
     cli = args.cli or shutil.which(command) or shutil.which(command + '.cmd') or command
     directory = args.directory or user_directory(args.vscode)
-    if args.action == 'snapshot':
+    if args.action == 'lazygit':
+        if not shutil.which('lazygit'): install_lazygit()
+    elif args.action == 'snapshot':
         snapshot(directory, cli)
     else:
         deploy(directory, cli, args.skip_extensions, vscode=args.vscode)

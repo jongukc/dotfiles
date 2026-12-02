@@ -318,7 +318,7 @@ if [ "$OS" = "Darwin" ]; then
 
     function nvim_setup {
         echo "[*] nvim_setup"
-        brew_install neovim ripgrep fd node wget unzip cmake ninja
+        brew_install neovim ripgrep fd node wget unzip cmake ninja lazygit
 
         rm -rf "$HOME/.config/nvim"
         mkdir -p "$HOME/.config"
@@ -598,19 +598,25 @@ function hyprland_setup {
     install waybar grim slurp wl-clipboard light mako
     install $(pkg qt5-wayland) $(pkg qt6-wayland)
     install rofi-wayland
-    install foot
+    # kitty is the primary terminal (Hyprland $terminal); foot stays as a fallback
+    install kitty foot
+    if [ "$DISTRO" = "debian" ]; then
+        sudo update-alternatives --set x-terminal-emulator /usr/bin/kitty
+    fi
 
     # Deploy configs (identical for both distros)
     mkdir -p "$HOME/.config"
     rm -rf "$HOME/.config/hypr"
     rm -rf "$HOME/.config/rofi"
     rm -rf "$HOME/.config/waybar"
+    rm -rf "$HOME/.config/kitty"
     rm -rf "$HOME/.config/foot"
     rm -rf "$HOME/.config/mako"
 
     cp -r "$CONFIGS/hypr" "$HOME/.config/"
     cp -r "$CONFIGS/rofi" "$HOME/.config/"
     cp -r "$CONFIGS/waybar" "$HOME/.config/"
+    cp -r "$CONFIGS/kitty" "$HOME/.config/"
     cp -r "$CONFIGS/foot" "$HOME/.config/"
     cp -r "$CONFIGS/mako" "$HOME/.config/"
 
@@ -903,6 +909,13 @@ function nvim_setup() {
 
     "$HOME/.cargo/bin/bob" install stable
     "$HOME/.cargo/bin/bob" use stable
+
+    # LazyGit for <leader>gg; Debian/Ubuntu get its release binary in ~/.local/bin
+    if [ "$DISTRO" = "arch" ]; then
+        install lazygit
+    else
+        PATH="$HOME/.local/bin:$PATH" python3 "$ROOT/scripts/vscodium.py" lazygit
+    fi
 
     mkdir -p "$HOME/.config"
     rm -rf "$HOME/.config/nvim"
