@@ -563,6 +563,44 @@ function gdb_setup {
     [ -f "$CONFIGS/gdb/gdbinit-gef.py" ] && cp "$CONFIGS/gdb/gdbinit-gef.py" "$HOME/.gdbinit-gef.py"
 }
 
+# Debian/Ubuntu package kitty 0.32, which predates Wayland fractional-scale support
+# (kitty 0.34): at Hyprland's 1.25/1.67 scales it renders at 2x and the compositor
+# downsamples it, blurring all text. Install kitty's official build into /opt
+# instead; re-running this upgrades it to the current release. kitty-terminfo
+# still comes from apt so root/sudo programs know TERM=xterm-kitty.
+function kitty_official_install {
+    local ver arch tmp f
+    ver=$(curl -fsSL https://sw.kovidgoyal.net/kitty/current-version.txt)
+    case "$(uname -m)" in
+        aarch64) arch=arm64 ;;
+        *)       arch=x86_64 ;;
+    esac
+    if [ "$(/opt/kitty.app/bin/kitty --version 2>/dev/null | awk '{print $2}')" != "$ver" ]; then
+        echo "[+] Installing kitty $ver (official build) into /opt/kitty.app..."
+        tmp=$(mktemp -d)
+        curl -fsSL "https://github.com/kovidgoyal/kitty/releases/download/v$ver/kitty-$ver-$arch.txz" -o "$tmp/kitty.txz"
+        mkdir "$tmp/kitty.app"
+        tar xJf "$tmp/kitty.txz" -C "$tmp/kitty.app"
+        sudo rm -rf /opt/kitty.app
+        sudo mv "$tmp/kitty.app" /opt/kitty.app
+        sudo chown -R root:root /opt/kitty.app
+        rm -rf "$tmp"
+    fi
+
+    # /usr/local/bin comes before /usr/bin, so this kitty wins over any apt one
+    sudo ln -sf /opt/kitty.app/bin/kitty /opt/kitty.app/bin/kitten /usr/local/bin/
+    # same desktop-file IDs as apt's, so these take precedence in launchers
+    sudo mkdir -p /usr/local/share/applications
+    for f in kitty.desktop kitty-open.desktop; do
+        sed -e 's|^TryExec=kitty|TryExec=/usr/local/bin/kitty|' \
+            -e 's|^Exec=kitty|Exec=/usr/local/bin/kitty|' \
+            -e 's|^Icon=kitty$|Icon=/opt/kitty.app/share/icons/hicolor/256x256/apps/kitty.png|' \
+            "/opt/kitty.app/share/applications/$f" | sudo tee "/usr/local/share/applications/$f" >/dev/null
+    done
+    sudo update-alternatives --install /usr/bin/x-terminal-emulator x-terminal-emulator /usr/local/bin/kitty 60
+    sudo update-alternatives --set x-terminal-emulator /usr/local/bin/kitty
+}
+
 function hyprland_setup {
     echo "[*] hyprland_setup"
 
@@ -599,9 +637,12 @@ function hyprland_setup {
     install $(pkg qt5-wayland) $(pkg qt6-wayland)
     install rofi-wayland
     # kitty is the primary terminal (Hyprland $terminal); foot stays as a fallback
-    install kitty foot
-    if [ "$DISTRO" = "debian" ]; then
-        sudo update-alternatives --set x-terminal-emulator /usr/bin/kitty
+    install foot
+    if [ "$DISTRO" = "arch" ]; then
+        install kitty
+    else
+        install kitty-terminfo
+        kitty_official_install
     fi
 
     # Deploy configs (identical for both distros)
