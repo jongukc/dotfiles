@@ -90,7 +90,7 @@ local EXT_TO_LANG = {
     hcl = "hcl",
     glsl = "glsl",
     wgsl = "wgsl",
-    palmer = "palmer",
+    palm = "palmer",
     pasm = "pasm",
 }
 

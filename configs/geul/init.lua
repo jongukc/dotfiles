@@ -28,6 +28,10 @@ geul.opt.set("clipboard", "unnamedplus") -- sync unnamed yanks/deletes/puts with
 geul.opt.set("esc_nohlsearch", true) -- Esc in Normal mode clears search highlighting
 geul.opt.set("textwidth", 80) -- `gq` formats to this width
 geul.opt.set("colorcolumn", "+1") -- a ruler just past textwidth ("" hides it)
+geul.opt.set("ui_style", "tui") -- "tui" (Neovim-like grid) or "gui"
+geul.opt.set("titlebar_left", "workspace,branch,file") -- add "buffers" for buffer tabs
+geul.opt.set("titlebar_center", "windows")
+geul.opt.set("titlebar_right", "")
 
 -- General keymaps (all policy lives in Lua, inspectable via `<leader>sk`).
 local map = geul.keymap.set
