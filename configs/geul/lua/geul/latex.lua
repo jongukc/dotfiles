@@ -150,6 +150,12 @@ end
 local building = false
 local queued = nil -- a save during a build: build once more afterwards
 
+-- Over SSH, reading the PDF and looking up SyncTeX are network round trips
+-- (megabytes for the PDF), so they run in the background there.
+local function remote()
+    return geul.backend ~= nil and geul.backend.is_remote() == true
+end
+
 --- Builds the root document in the background (through the workspace backend, so
 --- also over SSH) and never blocks typing. `on_done(ok, pdf_path)` runs after
 --- it finishes; saves during a build queue one more build. Returns false when
@@ -178,20 +184,32 @@ function M.build(buf_id, on_done)
         on_exit = function(res)
             building = false
             local ok = res.status == 0
-            if ok then
-                geul.pdf.reload()
-                geul.notify("LaTeX: built " .. pdf_path)
-            else
+            local function finish()
+                if on_done then
+                    on_done(ok, pdf_path)
+                end
+                if queued then
+                    local next_build = queued
+                    queued = nil
+                    M.build(next_build.buf, next_build.on_done)
+                end
+            end
+            if not ok then
                 local why = first_error(res.stdout .. "\n" .. res.stderr) or ("exit " .. tostring(res.status))
                 geul.notify("LaTeX build failed (" .. name .. "): " .. why, "error")
+                return finish()
             end
-            if on_done then
-                on_done(ok, pdf_path)
+            -- Fetch the new PDF in the background (over SSH it is megabytes
+            -- through the network) and swap it in when it has arrived.
+            local function reloaded()
+                geul.notify("LaTeX: built " .. pdf_path)
+                finish()
             end
-            if queued then
-                local next_build = queued
-                queued = nil
-                M.build(next_build.buf, next_build.on_done)
+            if geul.pdf.reload_async and remote() then
+                geul.pdf.reload_async(nil, reloaded)
+            else
+                geul.pdf.reload()
+                reloaded()
             end
         end,
     })
@@ -219,13 +237,19 @@ function M.synctex_forward(buf_id)
     if not cur then
         return false
     end
-    local rect, err = geul.pdf.synctex_forward(info.id, tex_path, cur.line + 1, cur.col + 1)
-    if not rect then
-        geul.notify("SyncTeX: " .. tostring(err))
-        return false
+    local function done(rect, err)
+        if not rect then
+            geul.notify("SyncTeX: " .. tostring(err))
+            return false
+        end
+        geul.notify(string.format("SyncTeX -> page %d", (rect.page or 0) + 1))
+        return true
     end
-    geul.notify(string.format("SyncTeX -> page %d", (rect.page or 0) + 1))
-    return true
+    if geul.pdf.synctex_forward_async and remote() then
+        geul.pdf.synctex_forward_async(info.id, tex_path, cur.line + 1, cur.col + 1, done)
+        return true
+    end
+    return done(geul.pdf.synctex_forward(info.id, tex_path, cur.line + 1, cur.col + 1))
 end
 
 --- Opens side-by-side `.tex` + native `.pdf` paper workspace (`Ctrl+Shift+P`).

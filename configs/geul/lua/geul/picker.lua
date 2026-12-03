@@ -311,7 +311,11 @@ function M.buffers()
     last_launcher = M.buffers
     local cur_id = geul.buf.current()
     local rows = {}
+    local output = geul.output and geul.output.buffer()
     for _, id in ipairs(geul.buf.list()) do
+        if id == output then
+            goto continue -- the command output panel (`g<` shows it)
+        end
         local p = geul.buf.path(id)
         local kind, scheme = buffer_kind(id)
         local name, glyph, label
@@ -341,6 +345,7 @@ function M.buffers()
             buf_id = id,
             rank = (id == cur_id) and math.huge or (P.seen[id] or 0),
         }
+        ::continue::
     end
     -- Terminals and PDFs live in panes; list them as buffers too.
     for _, pane in ipairs(geul.pane.list()) do

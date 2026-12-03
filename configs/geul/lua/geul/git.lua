@@ -92,6 +92,43 @@ local function buffer_exists(buf)
     return false
 end
 
+-- The pane of the current tab that shows `buf`, if any.
+local function pane_showing(buf)
+    for _, p in ipairs(geul.pane.list()) do
+        if p.kind == "editor" and p.buffer == buf then
+            return p.id
+        end
+    end
+end
+
+-- Replaces the text of a special (status, log, show, ...) buffer. These stay
+-- read-only so stray Vim edits (`dd`, Visual `s`, ...) cannot corrupt them
+-- (a binary older than `geul.buf.set_readonly` just leaves them writable).
+local function set_special_text(buf, text)
+    local set_readonly = geul.buf.set_readonly or function() end
+    set_readonly(buf, false)
+    local ok, err = pcall(geul.buf.set_text, buf, text)
+    set_readonly(buf, true)
+    if not ok then
+        error(err, 0)
+    end
+    geul.buf.mark_saved(buf)
+end
+
+-- 0-based line that contains byte offset `b`.
+local function line_of_byte(buf, b)
+    local lo, hi = 0, math.max(geul.buf.line_count(buf) - 1, 0)
+    while lo < hi do
+        local mid = (lo + hi + 1) // 2
+        if geul.buf.line_start_byte(buf, mid) <= b then
+            lo = mid
+        else
+            hi = mid - 1
+        end
+    end
+    return lo
+end
+
 local function workspace_root()
     return path.normalize(geul.fs.cwd() or ".")
 end
@@ -334,14 +371,38 @@ function M.read_branch(repo)
     return sha and sha:sub(1, 7) or nil
 end
 
--- Stamp of the index file, to notice staging done outside Geul.
+-- Where shared refs live: `<gitdir>/commondir` in a linked worktree.
+local function common_dir(repo)
+    if repo.common_dir == nil then
+        local txt = geul.fs.read(path.join(repo.gitdir, "commondir"))
+        local cd = txt and trim(txt)
+        if cd and cd ~= "" then
+            repo.common_dir = path.is_absolute(cd) and path.normalize(cd) or path.join(repo.gitdir, cd)
+        else
+            repo.common_dir = repo.gitdir
+        end
+    end
+    return repo.common_dir
+end
+
+-- Stamp of the index file and of the commit HEAD points at, to notice staging
+-- and commits done outside Geul. The loose ref changes with every commit, even
+-- one in the same second as the last check or one that leaves the index as it
+-- was (`commit --amend` of the message only).
 local function index_stamp(repo)
     local st = geul.fs.stat(path.join(repo.gitdir, "index"))
     local head = geul.fs.read(path.join(repo.gitdir, "HEAD")) or ""
-    if not st then
-        return "none|" .. head
+    local ref = head:match("^ref:%s*([^\r\n]+)")
+    local target = ""
+    if ref then
+        target = geul.fs.read(path.join(repo.gitdir, ref))
+            or (common_dir(repo) ~= repo.gitdir and geul.fs.read(path.join(common_dir(repo), ref)))
+            or ""
     end
-    return string.format("%s|%s|%s", tostring(st.modified), tostring(st.size), head)
+    if not st then
+        return "none|" .. head .. "|" .. target
+    end
+    return string.format("%s|%s|%s|%s", tostring(st.modified), tostring(st.size), head, target)
 end
 
 -- The repository for the current context: the current file's, an Oil
@@ -918,6 +979,13 @@ local function fetch_base(buf, sync, with_blame)
         local index_raw = idx.status == 0 and idx.stdout or nil
         local head_raw = head.status == 0 and head.stdout or nil
         local index_changed = index_raw ~= st.index_raw
+        -- The file's committed text moved (a commit, reset, or pull, often from
+        -- another terminal): the cached blame still calls the newly committed
+        -- lines "Not committed yet". Staging alone leaves blame as it is.
+        if st.base_loaded and head_raw ~= st.head and M.config.current_line_blame and not with_blame then
+            fetch_blame(buf)
+        end
+        st.base_loaded = true
         st.tracked = index_raw ~= nil
         if index_changed then
             st.index_raw = index_raw
@@ -1416,8 +1484,7 @@ local function scratch_buffer(name, lines, filetype)
     else
         buf = geul.buf.create_virtual("git", vpath, "", { filetype = filetype })
     end
-    geul.buf.set_text(buf, table.concat(lines, "\n"))
-    geul.buf.mark_saved(buf)
+    set_special_text(buf, table.concat(lines, "\n"))
     geul.extmark.clear(NS_STATUS, buf)
     geul.cursor.set(0, 0, buf)
     return buf
@@ -1459,37 +1526,57 @@ local function back_keymap(buf, fallback_buf)
     end, { buffer = buf, desc = "Git: close" })
 end
 
---- `git show <rev>` in a buffer with diff coloring.
+-- Diff-shaped text (`git show`, `git diff`) in the one `git://show` buffer,
+-- reused for every commit and diff so they do not pile up; `q` goes back.
+local function show_diff_text(repo, lines, return_buf, rev)
+    local buf = scratch_buffer("show", lines, "git")
+    S.special[buf] = { repo = repo, kind = "show", rev = rev }
+    highlight_diff_lines(buf, lines)
+    back_keymap(buf, return_buf ~= buf and return_buf or nil)
+    return buf
+end
+
+--- `git show <rev>` in the `git://show` buffer, with diff coloring.
 function M.show_commit(repo, rev, return_buf)
     local res = M.run(repo.root, { "-c", "core.quotepath=off", "show", "--stat", "--patch", "--format=fuller", rev })
     if res.status ~= 0 then
         notify(trim(res.stderr), "error")
         return
     end
-    local lines = split_lines(res.stdout)
-    local buf = scratch_buffer("show/" .. rev, lines, "git")
-    S.special[buf] = { repo = repo, kind = "show", rev = rev }
-    highlight_diff_lines(buf, lines)
-    back_keymap(buf, return_buf)
-    return buf
+    return show_diff_text(repo, split_lines(res.stdout), return_buf, rev)
 end
 
--- Output of a non-interactive `:Git <args>` in `git://output`.
-local function show_output(repo, args, res)
+-- Result of a non-interactive `:Git <args>`: a notification when it is one
+-- line, otherwise the command output panel (`:help messages`) under a
+-- `:Git <args>` heading. `diff` and `show` go to the `git://show` buffer.
+local function show_output(repo, args, res, return_buf)
     local text = (res.stdout or "") .. (res.stderr or "")
     local lines = split_lines(text)
+    local ok = res.status == 0
     if #lines == 0 then
-        notify(table.concat(args, " ") .. (res.status == 0 and ": done" or (": exit " .. res.status)))
+        notify(table.concat(args, " ") .. (ok and ": done" or (": exit " .. res.status)), ok and "info" or "error")
+        return
+    end
+    if ok and (args[1] == "diff" or args[1] == "show") then
+        show_diff_text(repo, lines, return_buf)
         return
     end
     if #lines == 1 then
-        notify(lines[1], res.status == 0 and "info" or "error")
+        notify(lines[1], ok and "info" or "error")
         return
     end
-    local buf = scratch_buffer("output", lines, "git")
-    S.special[buf] = { repo = repo, kind = "output" }
-    highlight_diff_lines(buf, lines)
-    back_keymap(buf, nil)
+    local title = ":Git " .. table.concat(args, " ") .. (ok and "" or ("  (exit " .. res.status .. ")"))
+    -- Replaces the "git push …" note of a background run (an info note: the
+    -- panel already shows a failure, and warnings would repeat it there).
+    notify(table.concat(args, " ") .. (ok and ": done" or (": exit " .. res.status)))
+    if geul.output then
+        geul.output.show({ title = title, lines = lines, level = ok and "info" or "error" })
+    else
+        -- A Geul binary older than the output panel.
+        local buf = scratch_buffer("output", lines, "git")
+        S.special[buf] = { repo = repo, kind = "output" }
+        back_keymap(buf, nil)
+    end
 end
 
 ---------------------------------------------------------------------------
@@ -1662,8 +1749,7 @@ render_diffsplit = function()
     local index = d.use_index and (st.index or (st.tracked == false and d.empty_base))
     if index and d.base ~= index then
         d.base = index
-        geul.buf.set_text(d.old, (d.base.text:gsub("\r\n", "\n"):gsub("\n$", "")))
-        geul.buf.mark_saved(d.old)
+        set_special_text(d.old, (d.base.text:gsub("\r\n", "\n"):gsub("\n$", "")))
     end
     local rev = geul.buf.revision(d.work)
     if d.rendered_rev == rev and d.rendered_base == d.base then
@@ -1820,6 +1906,7 @@ function M.parse_status(out)
                 end
                 model.ahead = tonumber(h:match("ahead (%d+)")) or 0
                 model.behind = tonumber(h:match("behind (%d+)")) or 0
+                model.gone = h:match("%[gone%]") ~= nil
             end
         elseif #line >= 4 then
             local xy, p = line:sub(1, 2), line:sub(4)
@@ -1872,11 +1959,19 @@ local function file_diff_lines(repo, section, entry)
     return split_lines(res.stdout)
 end
 
+-- The commit sections under the files, as fugitive shows them: "Unpushed to
+-- <upstream>" and "Unpulled from <upstream>"; without an upstream (or with
+-- one that is gone), "Unpushed to *": the commits on no remote branch. When
+-- there is nothing to push or pull, the last few commits.
 local function fetch_log_sections(stt)
     local m, repo = stt.model, stt.repo
     stt.logs = {}
-    local function log(range, title)
-        local res = M.run(repo.root, { "log", "--format=%h%x1f%s%x1f%ar", "-n", "50", range })
+    local function log(title, kind, args)
+        local cmd = { "log", "--format=%h%x1f%s%x1f%ar", "-n", "256" }
+        for _, a in ipairs(args) do
+            cmd[#cmd + 1] = a
+        end
+        local res = M.run(repo.root, cmd)
         if res.status ~= 0 then
             return
         end
@@ -1888,29 +1983,24 @@ local function fetch_log_sections(stt)
             end
         end
         if #rows > 0 then
-            stt.logs[#stt.logs + 1] = { title = title, rows = rows }
+            stt.logs[#stt.logs + 1] = { title = title, kind = kind, rows = rows }
         end
     end
-    if m.upstream and (m.ahead or 0) > 0 then
-        log(m.upstream .. "..HEAD", "Unpushed to " .. m.upstream)
+    if m.initial then
+        return
     end
-    if m.upstream and (m.behind or 0) > 0 then
-        log("HEAD.." .. m.upstream, "Unpulled from " .. m.upstream)
-    end
-    if not m.initial and #stt.logs == 0 then
-        local res = M.run(repo.root, { "log", "--format=%h%x1f%s%x1f%ar", "-n", "5" })
-        if res.status == 0 then
-            local rows = {}
-            for _, l in ipairs(split_lines(res.stdout)) do
-                local sha, subject, when = l:match("^(%x+)\31(.-)\31(.*)$")
-                if sha then
-                    rows[#rows + 1] = { sha = sha, subject = subject, when = when }
-                end
-            end
-            if #rows > 0 then
-                stt.logs[#stt.logs + 1] = { title = "Recent commits", rows = rows }
-            end
+    if m.upstream and not m.gone then
+        if (m.ahead or 0) > 0 then
+            log("Unpushed to " .. m.upstream, "unpushed", { m.upstream .. "..HEAD" })
         end
+        if (m.behind or 0) > 0 then
+            log("Unpulled from " .. m.upstream, "unpulled", { "HEAD.." .. m.upstream })
+        end
+    elseif trim(M.run(repo.root, { "remote" }).stdout) ~= "" then
+        log("Unpushed to *", "unpushed", { "HEAD", "--not", "--remotes" })
+    end
+    if #stt.logs == 0 then
+        log("Recent commits", "recent", { "-n", "5" })
     end
 end
 
@@ -2011,15 +2101,14 @@ local function render_status(buf)
         span(ln, 0, #sec.title, "GitStatusSection")
         span(ln, #sec.title, #title, "GitStatusCount")
         for _, r in ipairs(sec.rows) do
-            ln = add(string.format("%s %s  (%s)", r.sha, r.subject, r.when), { kind = "commit", sha = r.sha })
+            ln = add(string.format("%s %s  (%s)", r.sha, r.subject, r.when), { kind = "commit", sha = r.sha, log = sec.kind })
             span(ln, 0, #r.sha, "GitHash")
             span(ln, #lines[ln] - #r.when - 2, #lines[ln], "GitDate")
         end
     end
 
     stt.rows = rows
-    geul.buf.set_text(buf, table.concat(lines, "\n"))
-    geul.buf.mark_saved(buf)
+    set_special_text(buf, table.concat(lines, "\n"))
     geul.extmark.clear(NS_STATUS, buf)
     for _, s in ipairs(spans) do
         local base = geul.buf.line_start_byte(buf, s[1] - 1)
@@ -2109,16 +2198,8 @@ local function status_action(stt, args, quiet)
         end
     end
     M.refresh_repo(stt.repo, true)
-    M.refresh_status_buffers()
+    M.refresh_status_buffers(true)
     return true
-end
-
-local function section_paths(stt, section)
-    local out = {}
-    for _, e in ipairs(stt.model[section] or {}) do
-        out[#out + 1] = e.path
-    end
-    return out
 end
 
 -- Hunk patch (with context) from an inline diff: the file header + one hunk.
@@ -2133,14 +2214,16 @@ local function inline_hunk_patch(row)
     return table.concat(out, "\n") .. "\n"
 end
 
-local function apply_inline_hunk(stt, row, reverse)
+-- `git apply --cached` of `patch` (reversed to unstage). `--recount` lets
+-- trimmed hunks (Visual line staging) keep their original `@@` counts.
+local function apply_cached_patch(stt, patch, reverse)
     local file = path.join(stt.repo.gitdir, "geul-hunk.patch")
-    local ok, err = geul.fs.write(file, inline_hunk_patch(row))
+    local ok, err = geul.fs.write(file, patch)
     if not ok then
         notify(tostring(err), "error")
         return
     end
-    local args = { "apply", "--cached", "--whitespace=nowarn" }
+    local args = { "apply", "--cached", "--recount", "--whitespace=nowarn" }
     if reverse then
         args[#args + 1] = "--reverse"
     end
@@ -2149,19 +2232,45 @@ local function apply_inline_hunk(stt, row, reverse)
     pcall(geul.fs.remove, file)
 end
 
+local function apply_inline_hunk(stt, row, reverse)
+    apply_cached_patch(stt, inline_hunk_patch(row), reverse)
+end
+
+local function stage_args(entries)
+    local args = { "add", "-A", "--" }
+    for _, e in ipairs(entries) do
+        args[#args + 1] = e.path
+    end
+    return args
+end
+
+-- `git reset` of staged entries (both sides of a rename); `git rm --cached`
+-- before the first commit, when there is no HEAD to reset to.
+local function unstage_args(stt, entries)
+    local args
+    if stt.model.initial then
+        args = { "rm", "--cached", "-q", "-r", "--" }
+    else
+        args = { "reset", "-q", "--" }
+    end
+    for _, e in ipairs(entries) do
+        args[#args + 1] = e.path
+        if e.orig then
+            args[#args + 1] = e.orig
+        end
+    end
+    return args
+end
+
 function M.status_stage(buf)
     local row, stt = row_at_cursor(buf)
     if not row then
         return
     end
     if row.kind == "section" and (row.section == "unstaged" or row.section == "untracked" or row.section == "unmerged") then
-        local args = { "add", "-A", "--" }
-        for _, p in ipairs(section_paths(stt, row.section)) do
-            args[#args + 1] = p
-        end
-        status_action(stt, args, true)
+        status_action(stt, stage_args(stt.model[row.section] or {}), true)
     elseif row.kind == "file" and row.section ~= "staged" then
-        status_action(stt, { "add", "-A", "--", row.entry.path }, true)
+        status_action(stt, stage_args({ row.entry }), true)
     elseif row.kind == "diff" and row.hunk and row.section == "unstaged" then
         apply_inline_hunk(stt, row, false)
     end
@@ -2172,26 +2281,10 @@ function M.status_unstage(buf)
     if not row then
         return
     end
-    local function unstage_args(paths)
-        local args
-        if stt.model.initial then
-            args = { "rm", "--cached", "-q", "-r", "--" }
-        else
-            args = { "reset", "-q", "--" }
-        end
-        for _, p in ipairs(paths) do
-            args[#args + 1] = p
-        end
-        return args
-    end
     if row.kind == "section" and row.section == "staged" then
-        status_action(stt, unstage_args(section_paths(stt, "staged")), true)
+        status_action(stt, unstage_args(stt, stt.model.staged), true)
     elseif row.kind == "file" and row.section == "staged" then
-        local paths = { row.entry.path }
-        if row.entry.orig then
-            paths[#paths + 1] = row.entry.orig
-        end
-        status_action(stt, unstage_args(paths), true)
+        status_action(stt, unstage_args(stt, { row.entry }), true)
     elseif row.kind == "diff" and row.hunk and row.section == "staged" then
         apply_inline_hunk(stt, row, true)
     end
@@ -2206,6 +2299,129 @@ function M.status_toggle(buf)
         M.status_unstage(buf)
     else
         M.status_stage(buf)
+    end
+end
+
+-- Patch of the selected lines of inline-diff hunks. Unselected changes on the
+-- side the patch applies to (the index's `-` lines when staging, its `+`
+-- lines when unstaging with `--reverse`) become context; the others are
+-- dropped. Returns nil when the selection holds no `+`/`-` line.
+local function selected_lines_patch(hunks, reverse)
+    local out, changed = {}, false
+    local header_done = {}
+    for _, h in ipairs(hunks) do
+        if not header_done[h.hunk.header] then
+            header_done[h.hunk.header] = true
+            for _, l in ipairs(h.hunk.header) do
+                out[#out + 1] = l
+            end
+        end
+        out[#out + 1] = h.hunk.lines[1]
+        local keep_prev = true
+        for j = 2, #h.hunk.lines do
+            local l = h.hunk.lines[j]
+            local c = l:sub(1, 1)
+            if c == "\\" then
+                if keep_prev then
+                    out[#out + 1] = l
+                end
+            elseif c == "+" or c == "-" then
+                if h.selected[j] then
+                    out[#out + 1] = l
+                    changed = true
+                    keep_prev = true
+                elseif (c == "-") ~= (reverse == true) then
+                    out[#out + 1] = " " .. l:sub(2)
+                    keep_prev = true
+                else
+                    keep_prev = false
+                end
+            else
+                out[#out + 1] = l
+                keep_prev = true
+            end
+        end
+    end
+    return changed and (table.concat(out, "\n") .. "\n") or nil
+end
+
+-- Visual `s` / `u` / `-`: stage, unstage, or toggle every file in the
+-- selection (a section header counts as all of its files); inside an inline
+-- diff, just the selected lines.
+function M.status_visual(buf, action)
+    local stt = status_state(buf)
+    local cur = geul.cursor.get(buf)
+    geul.vim.feedkeys("<Esc>")
+    if not stt or not stt.rows or not cur then
+        return
+    end
+    local anchor = line_of_byte(buf, cur.anchor or cur.byte)
+    local first, last = math.min(anchor, cur.line) + 1, math.max(anchor, cur.line) + 1
+
+    -- Files of `section` are staged ("stage") or unstaged ("unstage"), or not touched.
+    local function verb(section)
+        if section == "staged" then
+            return action ~= "stage" and "unstage" or nil
+        end
+        return action ~= "unstage" and "stage" or nil
+    end
+    local files = { stage = {}, unstage = {} }
+    local seen = {}
+    local function add_file(section, e)
+        local v = verb(section)
+        local key = section .. "\0" .. e.path
+        if v and not seen[key] then
+            seen[key] = true
+            table.insert(files[v], e)
+        end
+    end
+    for i = first, last do
+        local r = stt.rows[i]
+        if r and r.kind == "section" then
+            for _, e in ipairs(stt.model[r.section] or {}) do
+                add_file(r.section, e)
+            end
+        elseif r and r.kind == "file" then
+            add_file(r.section, r.entry)
+        end
+    end
+
+    -- Diff lines of files that are not staged whole: index of each row in its hunk.
+    local hunks = { stage = {}, unstage = {} }
+    local by_hunk = {}
+    for i = first, last do
+        local r = stt.rows[i]
+        local v = r and r.kind == "diff" and r.hunk and verb(r.section)
+        if v and not seen[r.section .. "\0" .. r.entry.path] then
+            local h = by_hunk[r.hunk]
+            if not h then
+                h = { hunk = r.hunk, selected = {} }
+                by_hunk[r.hunk] = h
+                table.insert(hunks[v], h)
+            end
+            local j = 1
+            while stt.rows[i - j] and stt.rows[i - j].hunk == r.hunk do
+                j = j + 1
+            end
+            h.selected[j] = true
+        end
+    end
+    local patches = {
+        stage = selected_lines_patch(hunks.stage, false),
+        unstage = selected_lines_patch(hunks.unstage, true),
+    }
+
+    if #files.stage > 0 then
+        status_action(stt, stage_args(files.stage), true)
+    end
+    if #files.unstage > 0 then
+        status_action(stt, unstage_args(stt, files.unstage), true)
+    end
+    if patches.stage then
+        apply_cached_patch(stt, patches.stage, false)
+    end
+    if patches.unstage then
+        apply_cached_patch(stt, patches.unstage, true)
     end
 end
 
@@ -2337,15 +2553,75 @@ function M.status_open(buf)
     end
 end
 
+-- Where `P` pushes a commit: the upstream's remote and branch, or the push
+-- remote (`branch.<name>.pushRemote`, `remote.pushDefault`) and a branch of
+-- the same name. Without either, the only remote (or `origin`). Returns
+-- `remote, ref` or `nil, reason`.
+local function push_destination(stt)
+    local m = stt.model
+    if m.detached or not m.head then
+        return nil, "detached HEAD: no branch to push to"
+    end
+    local function config(key)
+        local res = M.run(stt.repo.root, { "config", "--get", key })
+        local value = res.status == 0 and trim(res.stdout) or ""
+        return value ~= "" and value or nil
+    end
+    local upstream_remote = config("branch." .. m.head .. ".remote")
+    local remote = config("branch." .. m.head .. ".pushRemote") or config("remote.pushDefault") or upstream_remote
+    if not remote then
+        local remotes = split_lines(trim(M.run(stt.repo.root, { "remote" }).stdout))
+        for _, r in ipairs(remotes) do
+            if r == "origin" then
+                remote = r
+            end
+        end
+        remote = remote or (#remotes == 1 and remotes[1] or nil)
+    end
+    if not remote or remote == "." then
+        return nil, "no remote to push to (use :Git push <remote> <branch>)"
+    end
+    local merge = remote == upstream_remote and config("branch." .. m.head .. ".merge")
+    return remote, merge or ("refs/heads/" .. m.head)
+end
+
+--- `P` in the status buffer: on an unpushed commit, push it (and the commits
+--- before it) to the branch's remote; anywhere else, `git push`.
+function M.status_push(buf)
+    local row, stt = row_at_cursor(buf)
+    if not stt then
+        return
+    end
+    if not (row and row.kind == "commit") then
+        return M.run_command(stt.repo, { "push" })
+    end
+    local m = stt.model
+    if row.log == "unpulled" then
+        notify(row.sha .. " is on " .. (m.upstream or "the remote") .. " but not in " .. (m.head or "HEAD") .. ": pull it first", "warn")
+        return
+    elseif row.log == "recent" and m.upstream and not m.gone then
+        notify(row.sha .. " is already on " .. m.upstream)
+        return
+    end
+    local remote, ref = push_destination(stt)
+    if not remote then
+        notify(ref, "warn")
+        return
+    end
+    M.run_command(stt.repo, { "push", remote, row.sha .. ":" .. ref })
+end
+
 local STATUS_HELP = {
     "s      stage file / section / hunk under the cursor",
     "u      unstage file / section / hunk",
     "-      toggle staged",
+    "         (in Visual mode: every selected file, or the selected diff lines)",
     "=      toggle inline diff",
     "X      discard changes (asks first)",
     "<CR>   open file (at the hunk line) or commit",
     "dv     diff split of the file",
     "cc     commit      ca  amend      ce  amend, keep message",
+    "P      push: the commit under the cursor (and those before it), or the branch",
     "R      refresh     q   close",
 }
 
@@ -2388,10 +2664,25 @@ local function open_commit_buffer(stt, status_buf, amend, extra)
             break
         end
     end
-    if buf then
-        geul.buf.set_active(buf)
+    -- In its own split above the status buffer, as fugitive does, so the
+    -- status stays open for pushing after the commit.
+    local shown = buf and pane_showing(buf)
+    if shown then
+        geul.pane.focus(shown)
     else
-        buf = geul.buf.create_virtual("git", vpath, "", { filetype = "gitcommit" })
+        local status_pane = pane_showing(status_buf)
+        if status_pane then
+            geul.pane.focus(status_pane)
+        end
+        geul.pane.split("horizontal")
+        if buf then
+            geul.buf.set_active(buf)
+        else
+            buf = geul.buf.create_virtual("git", vpath, "", { filetype = "gitcommit" })
+        end
+        if status_pane then
+            geul.pane.swap("up")
+        end
     end
     geul.buf.set_text(buf, table.concat(lines, "\n"))
     geul.buf.mark_saved(buf)
@@ -2409,7 +2700,36 @@ local function open_commit_buffer(stt, status_buf, amend, extra)
     return buf
 end
 
+-- Closes the split of a finished (or abandoned) `COMMIT_EDITMSG` buffer,
+-- drops the buffer, and puts the cursor in the status buffer, on the newest
+-- unpushed commit. Runs after the `:w` (or `:wq`) that committed.
+function M.close_commit_buffer(buf, status_buf)
+    if buffer_exists(buf) then
+        local pane = pane_showing(buf)
+        if pane and geul.pane.count() > 1 then
+            geul.pane.focus(pane)
+            geul.pane.close()
+        elseif pane and status_buf and buffer_exists(status_buf) then
+            geul.buf.set_active(status_buf)
+        end
+        S.commits[buf] = nil
+        geul.buf.delete(buf)
+    end
+    local status_pane = status_buf and buffer_exists(status_buf) and pane_showing(status_buf)
+    if status_pane then
+        geul.pane.focus(status_pane)
+        local stt = status_state(status_buf)
+        for i, r in ipairs(stt and stt.rows or {}) do
+            if r.kind == "commit" then
+                geul.cursor.set(i - 1, 0, status_buf)
+                break
+            end
+        end
+    end
+end
+
 --- Commits with the message in the `COMMIT_EDITMSG` buffer (its `:w`).
+--- Returns `false, reason` when git refuses, which keeps `:wq` from closing it.
 function M.finish_commit(buf)
     local c = S.commits[buf]
     if not c then
@@ -2423,8 +2743,13 @@ function M.finish_commit(buf)
     end
     local text = trim(table.concat(msg, "\n"))
     if text == "" then
+        -- As git does: no commit, and the message split closes.
+        S.commits[buf] = nil
+        geul.buf.mark_saved(buf)
         notify("aborting commit due to empty commit message", "warn")
-        return
+        S.closing_commit = { buf = buf, status_buf = c.status_buf }
+        geul.cmd.exec("git.close_commit")
+        return true
     end
     local file = path.join(c.repo.gitdir, "COMMIT_EDITMSG")
     local ok, err = geul.fs.write(file, text .. "\n")
@@ -2441,22 +2766,30 @@ function M.finish_commit(buf)
     end
     local res = M.run(c.repo.root, args)
     if res.status ~= 0 then
-        notify("commit failed: " .. trim(res.stderr ~= "" and res.stderr or res.stdout), "error")
-        return
+        return false, "commit failed: " .. trim(res.stderr ~= "" and res.stderr or res.stdout)
     end
     geul.buf.mark_saved(buf)
     S.commits[buf] = nil
     notify(split_lines(trim(res.stdout))[1] or "committed")
+    local gens = {}
+    for b, st in pairs(S.bufs) do
+        gens[b] = st.blame_gen
+    end
     M.refresh_repo(c.repo, true)
-    for b in pairs(S.bufs) do
-        if S.bufs[b].repo == c.repo and buffer_exists(b) then
+    -- Files in the commit already refetch their blame (their HEAD text moved);
+    -- the rest still need a new summary after a message-only amend.
+    for b, st in pairs(S.bufs) do
+        if st.repo == c.repo and st.blame_gen == gens[b] and buffer_exists(b) then
             fetch_blame(b)
         end
     end
     if c.status_buf and buffer_exists(c.status_buf) then
-        geul.buf.set_active(c.status_buf)
         refresh_status(c.status_buf, true)
     end
+    -- After the whole command: `:wq` closes the split itself first.
+    S.closing_commit = { buf = buf, status_buf = c.status_buf }
+    geul.cmd.exec("git.close_commit")
+    return true
 end
 
 local function status_keymaps(buf)
@@ -2468,6 +2801,13 @@ local function status_keymaps(buf)
     map("s", M.status_stage, "stage")
     map("u", M.status_unstage, "unstage")
     map("-", M.status_toggle, "toggle staged")
+    -- In Visual mode the keys act on every selected file (or diff line);
+    -- without these, Vim's Visual `s` would delete the lines.
+    for lhs, action in pairs({ s = "stage", u = "unstage", ["-"] = "toggle" }) do
+        geul.keymap.set({ "v", "V", "vb" }, lhs, function()
+            M.status_visual(buf, action)
+        end, { buffer = buf, desc = "Git: " .. action .. " selection" })
+    end
     map("=", M.status_toggle_diff, "toggle inline diff")
     map("X", M.status_discard, "discard changes")
     map("<CR>", M.status_open, "open")
@@ -2486,6 +2826,7 @@ local function status_keymaps(buf)
     map("ce", function(b)
         status_action(status_state(b), { "commit", "--amend", "--no-edit" })
     end, "amend without editing")
+    map("P", M.status_push, "push")
     map("dv", function(b)
         local row, stt = row_at_cursor(b)
         if row and row.entry then
@@ -2532,7 +2873,8 @@ function M.open_status()
     local reuse_pane = not is_file_buffer(current) or (geul.buf.line_count(current) <= 1
         and (geul.buf.get_lines(current, 0, 1)[1] or "") == "" and not geul.buf.path(current))
     if not reuse_pane then
-        geul.pane.split("vertical")
+        -- Below the file, like fugitive's `:Git` (a stacked split).
+        geul.pane.split("horizontal")
     end
     local buf = nil
     for b, stt in pairs(S.status) do
@@ -2648,14 +2990,24 @@ function M.git_command(argline)
         end
         return
     end
+    M.run_command(repo, args)
+end
+
+--- Runs a non-interactive git command (in the background when it can) and
+--- shows its result: a notification, the command output panel, or the
+--- `git://show` buffer for `diff` and `show`. Signs and status buffers
+--- (with their commit sections) refresh afterwards.
+function M.run_command(repo, args)
+    local sub = args[1]
     local full = { "-c", "core.quotepath=off", "-c", "color.ui=never" }
     for _, a in ipairs(args) do
         full[#full + 1] = a
     end
+    local return_buf = geul.buf.current()
     local function done(res)
-        show_output(repo, args, res)
+        show_output(repo, args, res, return_buf)
         M.refresh_repo(repo)
-        M.refresh_status_buffers()
+        M.refresh_status_buffers(true)
     end
     local network = sub == "push" or sub == "pull" or sub == "fetch"
     if (use_jobs() or (network and use_backend_jobs())) and not (sub == "diff" or sub == "show") then
@@ -2709,9 +3061,19 @@ function M.setup()
 
     geul.on("BufWriteCmd", function(ev)
         if ev and ev.buffer and S.commits[ev.buffer] then
-            M.finish_commit(ev.buffer)
+            local ok, err = M.finish_commit(ev.buffer)
+            if ok == false then
+                error(err, 0) -- the write fails, so `:wq` keeps the message
+            end
         end
     end, group)
+    geul.cmd.register("git.close_commit", function()
+        local c = S.closing_commit
+        S.closing_commit = nil
+        if c then
+            M.close_commit_buffer(c.buf, c.status_buf)
+        end
+    end, { desc = "Git: close the COMMIT_EDITMSG split after committing" })
 
     geul.on("TextChanged", function(ev)
         if not (ev and ev.buffer) then

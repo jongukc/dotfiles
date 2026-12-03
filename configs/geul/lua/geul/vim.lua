@@ -198,22 +198,68 @@ function M.which_key(prefix)
     geul.notify(table.concat(parts, "  |  "))
 end
 
-local function insert_closer(char)
-    local cur = geul.cursor.get()
-    local line = geul.buf.get_lines(0, cur.line, cur.line + 1)[1] or ""
-    local at = cur.byte - geul.buf.line_start_byte(0, cur.line) + 1
-    if line:sub(at, at) == char and #geul.cursor.all() == 1 then
-        geul.cursor.set(cur.line, cur.col + 1)
+-- Insert-mode typing aids per file type, as buffer options (the Vim engine
+-- does the typing; `:help editing`). `autopairs` lists `open:close` pairs;
+-- `indentopen` the characters after which `Enter` indents one level more.
+-- Keyword languages describe whole lines with regular expressions (Rust
+-- regex syntax, as VS Code's indentation rules): `indentpattern` (the next
+-- line goes deeper), `dedentpattern` (this line closes a block: `end`,
+-- `else`), and `dedentnextpattern` (the next line goes back: `return`).
+M.AUTOPAIRS = "(:),[:],{:},\":\",':',`:`"
+local LISP_PAIRS = "(:),[:],{:},\":\""
+local SHELL = {
+    -- `then`, `do`, `else`, `case x in` at the end of a line (not in a comment).
+    indentpattern = [[^\s*([^#\s].*\b)?(then|do|else|in)\s*$]],
+    dedentpattern = [[^\s*(fi|done|esac|else|elif)\b]],
+}
+M.filetype_aids = {
+    python = {
+        indentopen = "{[(:",
+        dedentpattern = [[^\s*(else|elif|except|finally)\b]],
+        dedentnextpattern = [[^\s*(return|pass|break|continue|raise)\b]],
+    },
+    yaml = { indentopen = "{[(:" },
+    lua = {
+        -- `function f()`, `if x then`, `for ... do`, `repeat`, `else` (a line
+        -- that ends the block too, such as `if x then y() end`, does not).
+        indentpattern = [[^\s*((local\s+)?function\b.*\)|(do|repeat|else)|[^-\s].*(\bfunction\s*\(.*\)|\b(then|do|repeat|else)))\s*$]],
+        dedentpattern = [[^\s*(end|else|elseif|until)\b]],
+    },
+    sh = SHELL,
+    bash = SHELL,
+    zsh = SHELL,
+    ruby = {
+        indentpattern = [[^\s*((class|module|def|if|unless|case|while|until|for|begin|else|elsif|when|rescue|ensure)\b.*|.*\bdo(\s*\|[^|]*\|)?)\s*$]],
+        dedentpattern = [[^\s*(end|else|elsif|when|rescue|ensure)\b]],
+    },
+    julia = {
+        indentpattern = [[^\s*((function|if|elseif|else|for|while|let|begin|try|catch|finally|struct|mutable\s+struct|module|macro|quote)\b.*|.*\bdo(\s+[\w, ]+)?)\s*$]],
+        dedentpattern = [[^\s*(end|else|elseif|catch|finally)\b]],
+    },
+    elixir = {
+        indentpattern = [[(\bdo|->)\s*$]],
+        dedentpattern = [[^\s*(end|else|catch|rescue|after)\b]],
+    },
+    -- `'` starts lifetimes and quotes code, not strings.
+    rust = { autopairs = "(:),[:],{:},\":\",`:`" },
+    lisp = { autopairs = LISP_PAIRS },
+    commonlisp = { autopairs = LISP_PAIRS },
+    scheme = { autopairs = LISP_PAIRS },
+    racket = { autopairs = LISP_PAIRS },
+    clojure = { autopairs = LISP_PAIRS },
+    fennel = { autopairs = LISP_PAIRS },
+}
+
+function M.apply_filetype_aids(buf_id, filetype)
+    local aids = M.filetype_aids[filetype or ""]
+    if not aids then
         return
     end
-    if char == '"' then
-        local prev = at > 1 and line:sub(at - 1, at - 1) or ""
-        if prev ~= "\\" and not prev:match("[%w_]") then
-            geul.buf.insert_at_cursor('""', 1)
-            return
+    for name, value in pairs(aids) do
+        if name ~= "autopairs" or geul.opt.get("autopairs") ~= "" then
+            geul.bopt.set(buf_id, name, value)
         end
     end
-    geul.buf.insert_at_cursor(char)
 end
 
 function M.setup(opts)
@@ -246,29 +292,27 @@ function M.setup(opts)
     geul.keymap.set("n", "<leader>hl", "search.clear", { desc = "Clear search highlight" })
 
     -- Multi-cursor bindings (`PLAN.md` Section 4 #3)
-    geul.keymap.set("n", "<leader>n", "cursor.add_next_match", { desc = "Add cursor at next match" })
-    geul.keymap.set("n", "<leader>p", "cursor.add_prev_match", { desc = "Add cursor at prev match" })
+    geul.keymap.set({ "n", "v" }, "<leader>n", "cursor.add_next_match", { desc = "Add cursor at next match" })
+    geul.keymap.set({ "n", "v" }, "<leader>p", "cursor.add_prev_match", { desc = "Add cursor at prev match" })
     geul.keymap.set("n", "<leader><Up>", "cursor.add_above", { desc = "Add cursor above" })
     geul.keymap.set("n", "<leader><Down>", "cursor.add_below", { desc = "Add cursor below" })
     geul.keymap.set("n", "<leader>c", "cursor.clear", { desc = "Collapse cursors" })
 
-    -- Autopairs in Insert mode (opt-out via `opts.autopairs = false`)
-    if opts.autopairs ~= false then
-        local pairs_map = {
-            ["("] = "()",
-            ["["] = "[]",
-            ["{"] = "{}",
-        }
-        for open, pair in pairs(pairs_map) do
-            geul.keymap.set("i", open, function()
-                geul.buf.insert_at_cursor(pair, 1)
-            end, { desc = "Autopair " .. pair })
+    -- Insert-mode typing aids, done by the Vim engine so `.`, undo, and
+    -- several cursors see them: keep the indentation (`autoindent`), indent
+    -- after `{` and outdent `}` (`smartindent`), and close brackets and quotes
+    -- (`autopairs`; opt out with `opts.autopairs = false`).
+    geul.opt.set("autoindent", true)
+    geul.opt.set("smartindent", true)
+    geul.opt.set("autopairs", opts.autopairs == false and "" or M.AUTOPAIRS)
+    geul.off("geul.vim.aids")
+    geul.on("FileType", function(ev)
+        if ev and ev.buffer then
+            M.apply_filetype_aids(ev.buffer, ev.filetype)
         end
-        for _, close in ipairs({ ")", "]", "}", '"' }) do
-            geul.keymap.set("i", close, function()
-                insert_closer(close)
-            end, { desc = "Autopair " .. close })
-        end
+    end, { group = "geul.vim.aids" })
+    for _, id in ipairs(geul.buf.list()) do
+        M.apply_filetype_aids(id, geul.buf.filetype(id))
     end
 
     -- Auto-indent detection (`vim-sleuth` parity)

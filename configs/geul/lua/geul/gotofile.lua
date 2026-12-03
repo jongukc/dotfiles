@@ -111,7 +111,7 @@ function M.open_first(candidates, on_host)
             end
         elseif is_file(p) then
             if p:lower():match("%.pdf$") then
-                require("geul.pdfium").open(p, { split = "vertical", focus = true })
+                require("geul.pdfium").open(p)
             else
                 geul.buf.open(p)
             end

@@ -267,6 +267,11 @@ function M.apply(theme)
     hl("GitCommitSummary", { fg = c.fg0 })
     hl("GitCommitComment", { fg = c.comment, italic = true })
 
+    -- Command output panel (`:messages`, `g<`, `geul.output`)
+    hl("OutputTitle", { fg = style(ui.accent).fg, bold = true })
+    hl("OutputWarn", { fg = c.yellow, bold = true })
+    hl("OutputError", { fg = c.red, bold = true })
+
     -- Diagnostics & LSP
     hl("DiagnosticError", { fg = c.red, sp = c.red, undercurl = true })
     hl("DiagnosticWarn", { fg = c.yellow, sp = c.yellow, undercurl = true })

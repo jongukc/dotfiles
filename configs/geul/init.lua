@@ -23,6 +23,7 @@ geul.opt.set("wrap", false)
 geul.opt.set("linebreak", true)
 geul.opt.set("breakindent", true)
 geul.opt.set("scrolloff", 4)
+geul.opt.set("sidescrolloff", 8) -- columns kept visible beside the cursor on long lines
 geul.opt.set("clipboard", "unnamedplus") -- sync unnamed yanks/deletes/puts with the system clipboard ("" disables)
 geul.opt.set("esc_nohlsearch", true) -- Esc in Normal mode clears search highlighting
 geul.opt.set("textwidth", 80) -- `gq` formats to this width
@@ -165,6 +166,8 @@ require("geul.latex").setup()
 
 -- Language servers, diagnostics, completion, snippets, and format-on-save.
 require("geul.lsp").setup()
+-- The completion popup opens by itself as you type (`:AutocompleteToggle`).
+require("geul.autocomplete").setup()
 
 -- Config Mode (`Ctrl+,`, hot-reload on save) and the workspace/SSH switcher (`Ctrl+Shift+O`).
 require("geul.config_mode").setup()

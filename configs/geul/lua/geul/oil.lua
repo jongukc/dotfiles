@@ -463,7 +463,7 @@ function M.select_current(buf_id)
     if e.is_dir then
         populate_oil_buffer(own_buffer(buf_id, e.path), e.path)
     elseif e.path:lower():match("%.pdf$") then
-        require("geul.pdfium").open(e.path, { split = "vertical", focus = true })
+        require("geul.pdfium").open(e.path)
     else
         geul.buf.open(e.path)
     end
